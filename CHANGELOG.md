@@ -4,6 +4,9 @@ What changed in each release of this plugin. Versions follow [semantic versionin
 
 ## [Unreleased]
 
+- A file named as the DAT names a dump but with other checksums is offered, lower, rather than passed over: an NES
+  ROM with another header than a headered DAT's looks just that way. Romdex checks what arrives.
+- Each search writes what it compared to the container's log, so why something wasn't offered can be seen.
 - A ROM with a copier header, as NES, Lynx, Atari 7800 and some SNES sets have them, is offered for its dump: it was
   passed over as another dump, since archive.org's checksums count the header. Romdex reads past it.
 - A revision named by its letter, such as `Legend of Zelda, The (USA) (Rev-A).nes`, is found for the DAT's

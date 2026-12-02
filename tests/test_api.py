@@ -211,12 +211,13 @@ def test_a_dump_is_found_by_its_checksums_whatever_its_name(fake, client):
     assert json.loads(found["candidateId"]) == {"i": "renamed", "d": "Pixel Pond (USA)", "f": ["roms/pond.bin"]}
 
 
-def test_a_file_named_as_the_dat_names_it_but_with_other_checksums_is_another_dump(fake, client):
+def test_a_file_named_as_the_dat_names_it_but_with_other_checksums_is_offered_lower(fake, client):
+    # Another header than the DAT's, or a bad dump: Romdex checks what arrives, so it's offered, after the rest.
     fake.add("bad-set", {"Pixel Pond (USA).gb": POND_BAD})
     fake.add("no-sums", {"Pixel Pond (USA).gb": POND_BAD}, checksums=False)
-    [found] = search(client, settings("bad-set", "no-sums"))
-    assert found["source"] == "Internet Archive: no-sums"
-    assert found["verified"] is False and found["score"] == 0.85  # the size isn't the DAT's either
+    found = search(client, settings("bad-set", "no-sums"))
+    assert [(f["source"].split(": ")[1], f["score"]) for f in found] == [("no-sums", 0.85), ("bad-set", 0.7)]
+    assert "aren't the DAT's" in found[1]["notes"] and found[1]["verified"] is False
 
 
 def test_an_archive_named_after_the_dump_is_offered_for_romdex_to_look_inside(fake, client):
@@ -495,7 +496,31 @@ def test_a_rom_with_a_copier_header_isnt_taken_for_another_dump(fake, client):
     assert "copier header" in found["notes"]
     # A header's worth bigger isn't a header on a system without them.
     fake.add("gb-set", {"Pixel Pond (USA).gb": POND + b"\x00" * 16})
-    assert search(client, settings("gb-set")) == []
+    [found] = search(client, settings("gb-set"))
+    assert found["score"] == 0.7 and "copier header" not in found["notes"]
+
+
+def test_a_rom_with_another_header_than_a_headered_dats_is_offered(fake, client):
+    # A headered DAT's NES 2.0 header and a collection's iNES one: the same size, other checksums.
+    dat_file = b"NES\x1a\x08" + b"\x00" * 11 + ZELDA
+    game = {"system": "Nintendo - Nintendo Entertainment System", "title": "Legend of Zelda, The", "dumps": [
+        {"name": "Legend of Zelda, The (USA) (Rev 1)", "regions": ["USA"],
+         "files": [{"name": "Legend of Zelda, The (USA) (Rev 1).nes", **sums(dat_file)}]}]}
+    fake.add("nes-set", {"Games/Legend of Zelda, The (USA) (Rev-A).nes": ZELDA_HEADERED})
+    [found] = search(client, settings("nes-set"), game)
+    assert found["name"] == "Legend of Zelda, The (USA) (Rev-A).nes" and found["score"] == 0.7
+
+
+def test_a_search_logs_what_it_compared(fake, client, caplog):
+    fake.add("nes-set", {"Games/Legend of Zelda, The (USA) (Rev-A).nes": ZELDA_HEADERED, "Games/Zelda II (USA).nes": b"?"})
+    fake.add("gb-set", {"Frog Racer (USA).gb": b"?"})
+    with caplog.at_level("INFO", logger="romdex.archive"):
+        search(client, settings("nes-set", "gb-set"), zelda_game("Legend of Zelda, The (USA) (Rev 1)"))
+    text = caplog.text
+    assert "Search for Legend of Zelda, The (Nintendo - Nintendo Entertainment System)" in text
+    assert "Legend of Zelda, The (USA) (Rev 1).nes (4096 bytes" in text
+    assert "nes-set: offers Legend of Zelda, The (USA) (Rev-A).nes" in text
+    assert "gb-set: nothing (1 files); closest names: none" in text
 
 
 def test_a_file_named_as_another_of_the_games_dumps_isnt_offered_as_the_closest_name(fake, client):

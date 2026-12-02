@@ -19,10 +19,11 @@ It runs beside [Romdex](https://github.com/Dextrd/Romdex) as a container of its 
   - files whose checksums are the DAT's, whatever they're called: `verified`, with a score of 1;
   - files named as the DAT names them, such as `Pixel Pond (USA).gb`, or a disc's cue sheet and every track, in
     whichever folder of the item they're in. A revision named by its letter, as older sets do (`Rev-A`, `Rev B`),
-    counts as the one numbered so (`Rev 1`, `Rev 2`). A file with that name but other checksums than the DAT's is
-    another dump, such as a bad one, and isn't offered; unless it's a copier header bigger than the DAT says, as
-    NES, Lynx, Atari 7800 and some SNES ROMs come, as archive.org's checksums count the header and Romdex reads past
-    it;
+    counts as the one numbered so (`Rev 1`, `Rev 2`). A file with a copier header, as NES, Lynx, Atari 7800 and some
+    SNES ROMs come, can be bigger than the DAT says by the header, or have other checksums than a headered DAT's when
+    its header isn't the same; Romdex reads past headers, so it's offered all the same. Any other file with that
+    name but other checksums than the DAT's, such as a bad dump, is offered too, but after everything else, as
+    Romdex checks what arrives and goes on to the next offer when it isn't the dump;
   - an archive or a CHD named after the dump, such as `Pixel Pond (USA).zip`, which Romdex reads inside;
   - failing those, the file named most like the dump, if it's at least as alike as **Lowest match score**, but for
     one named as another of the game's dumps, such as another revision.
@@ -35,6 +36,9 @@ It runs beside [Romdex](https://github.com/Dextrd/Romdex) as a container of its 
   fetch, so Romdex goes on to the next offer. Romdex then works out what arrived from its checksums and files only
   what it can verify.
 - **Cancel.** Stops a download between chunks and deletes what it wrote.
+
+Each search writes what it compared to the container's log (`docker logs romdex-retriever-archive`): the dumps Romdex
+asked for with their sizes and CRC32s, and for each item what it offered, or the files named closest when nothing.
 
 ## Settings
 

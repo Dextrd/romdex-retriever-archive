@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,7 @@ MANIFEST: dict[str, Any] = {
     ],
 }
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 index = Index(Path(CACHE))
 schedule = Schedule(index)
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -37,6 +38,7 @@ HEADERS = {".nes": 16, ".lnx": 64, ".a78": 128, ".smc": 512, ".sfc": 512, ".swc"
 # Words that don't say which game a file is, so a name is looked up by the others.
 _TAGS = {"usa", "europe", "japan", "world", "en", "fr", "de", "es", "it", "ja", "rev", "v1", "beta", "proto", "demo",
          "the", "a", "of", "and", "disc", "track"}
+log = logging.getLogger("romdex.archive")
 SEARCH_BUDGET_SECONDS = 75.0  # Romdex gives a search two minutes; what's slower is indexed in the background
 DOWNLOAD_TRIES = 4
 
@@ -83,23 +85,32 @@ def _differs(have: File, want: Any) -> bool:
     return False
 
 
-def _by_names(item: Item, dump: TargetDump) -> tuple[list[File], float] | None:
-    """The dump's files by the names the DAT gives them, all in one folder."""
+# How sure a file named as the DAT names it is: as the DAT has it, or another size, or with other checksums.
+NAMED, NAMED_OTHER_SIZE, NAMED_OTHER_CHECKSUMS = 0.95, 0.85, 0.7
+
+
+def _by_names(item: Item, dump: TargetDump) -> tuple[list[File], float, bool] | None:
+    """The dump's files by the names the DAT gives them, all in one folder, how sure that is, and whether their
+    checksums aren't the DAT's. Those are still offered, lower: the same game with another header than the DAT's,
+    as headered DATs and collections often differ, looks just like a bad dump, and Romdex checks what arrives."""
     if not dump.files:
         return None
-    folders: dict[str, list[File]] = {}
+    folders: dict[str, dict[str, File]] = {}
     for want in dump.files:
         for i in item.by_base.get(key(want.name), []):
             f = item.files[i]
-            if not _differs(f, want):
-                folders.setdefault(str(PurePosixPath(f.path).parent), []).append(f)
-    for picked in folders.values():
-        names = {key(f.base): f for f in picked}
-        if all(key(w.name) in names for w in dump.files):
-            chosen = [names[key(w.name)] for w in dump.files]
-            same = all(_same_size(f, w) for f, w in zip(chosen, dump.files))
-            return chosen, 0.95 if same else 0.85
-    return None
+            folders.setdefault(str(PurePosixPath(f.path).parent), {}).setdefault(key(want.name), f)
+    best = None
+    for names in folders.values():
+        if not all(key(w.name) in names for w in dump.files):
+            continue
+        chosen = [names[key(w.name)] for w in dump.files]
+        differs = any(_differs(f, w) for f, w in zip(chosen, dump.files))
+        score = (NAMED_OTHER_CHECKSUMS if differs else NAMED if all(_same_size(f, w) for f, w in zip(chosen, dump.files))
+                 else NAMED_OTHER_SIZE)
+        if best is None or score > best[1]:
+            best = (chosen, score, differs)
+    return best
 
 
 def _packed(item: Item, dump: TargetDump) -> list[File] | None:
@@ -116,19 +127,22 @@ def _alike(item: Item, dump: TargetDump, min_score: float, others: frozenset[str
         return None
     pool = {i for posting in lists[:2] for i in posting}
     games = [item.files[i] for i in pool if item.files[i].suffix not in EXTRAS and key(item.files[i].stem) not in others]
-    # A loose file of a one-file dump with other checksums than the DAT's is another dump, whatever it's called.
-    if len(dump.files) == 1:
-        games = [f for f in games if f.suffix in CONTAINERS or not _differs(f, dump.files[0])]
-    best = max(games, key=lambda f: (similarity(dump.name, f.stem), f.path), default=None)
-    if best is None or (score := similarity(dump.name, best.stem) * 0.9) < min_score:
+
+    def score(f: File) -> float:
+        # A loose file of a one-file dump with other checksums than the DAT's is likelier another dump, so lower.
+        lower = 0.8 if len(dump.files) == 1 and f.suffix not in CONTAINERS and _differs(f, dump.files[0]) else 1.0
+        return similarity(dump.name, f.stem) * 0.9 * lower
+    best = max(games, key=lambda f: (score(f), f.path), default=None)
+    if best is None or (best_score := score(best)) < min_score:
         return None
+    score_ = best_score
     # A cue sheet or gdi comes with its tracks, named after it in its folder.
     if best.suffix in (".cue", ".gdi"):
         folder, stem = PurePosixPath(best.path).parent, best.stem.lower()
         tracks = [f for f in item.files if PurePosixPath(f.path).parent == folder and f.stem.lower().startswith(stem)
                   and f.suffix not in EXTRAS]
-        return sorted(tracks, key=lambda f: (f.suffix not in (".cue", ".gdi"), f.path)), score
-    return [best], score
+        return sorted(tracks, key=lambda f: (f.suffix not in (".cue", ".gdi"), f.path)), score_
+    return [best], score_
 
 
 def match(item: Item, dump: TargetDump, min_score: float, others: frozenset[str] = frozenset()) -> tuple[list[File], float, bool, str] | None:
@@ -136,8 +150,12 @@ def match(item: Item, dump: TargetDump, min_score: float, others: frozenset[str]
     if found := _by_checksums(item, dump):
         return found, 1.0, True, "Its checksums are the DAT's."
     if named := _by_names(item, dump):
-        header = any(headered(f, w) for f, w in zip(named[0], dump.files))
-        return named[0], named[1], False, "Named as the DAT names it" + (", with a copier header Romdex reads past." if header else ".")
+        files, score, differs = named
+        header = any(headered(f, w) for f, w in zip(files, dump.files))
+        how = ("Named as the DAT names it, but archive.org's checksums for it aren't the DAT's: another header than "
+               "the DAT's, or a bad dump; Romdex checks it." if differs
+               else "Named as the DAT names it" + (", with a copier header Romdex reads past." if header else "."))
+        return files, score, False, how
     if packed := _packed(item, dump):
         return packed, 0.9, False, "An archive named after the dump; Romdex checks what's inside."
     if alike := _alike(item, dump, min_score, others):
@@ -168,7 +186,43 @@ def search(index: Index, target: Target, limit: int, settings: dict[str, Any]) -
             files, score, verified, how = matched
             found.append(((d, not verified, -score, place), _candidate(item, dump, files, score, verified, how)))
     found.sort(key=lambda f: f[0])
+    _log_search(target, wanted, items, account, found, problems)
     return [c for _, c in found[:limit]], problems
+
+
+def _file_text(name: str, size: int | None, crc32: str | None) -> str:
+    return f"{name} ({size if size is not None else '?'} bytes, CRC32 {crc32 or '?'})"
+
+
+def _log_search(target: Target, wanted: list[TargetDump], items: list[Item], account: archive.Login | None,
+                found: list[tuple[tuple[Any, ...], Candidate]], problems: list[str]) -> None:
+    """What a search compared, for working out why something wasn't offered: in the container's log."""
+    log.info("Search for %s (%s): %s", target.title, target.system,
+             "; ".join(f"{d.name} [{', '.join(_file_text(f.name, f.size, f.crc32) for f in d.files) or 'no files'}]"
+                       for d in wanted) or "no dumps wanted")
+    for item in items:
+        offered = [c for _, c in found if c.source.endswith(f": {item.identifier}")]
+        if item.restricted and account is None:
+            log.info("  %s: skipped, it needs an archive.org login", item.identifier)
+        elif offered:
+            for c in offered:
+                log.info("  %s: offers %s for %s, score %s: %s", item.identifier, c.name, c.dump_name, c.score, c.notes)
+        else:
+            near = sorted(((max(similarity(d.name, f.stem) for d in wanted), f) for f in _near(item, wanted)),
+                          key=lambda p: -p[0])[:3]
+            log.info("  %s: nothing (%d files); closest names: %s", item.identifier, len(item.files),
+                     "; ".join(f"{_file_text(f.path, f.size, f.crc32)} at {s:.2f}" for s, f in near) or "none")
+    for problem in problems:
+        log.info("  %s", problem)
+
+
+def _near(item: Item, wanted: list[TargetDump]) -> set[File]:
+    """Files sharing a word that names the game, other than tags."""
+    found: set[int] = set()
+    for dump in wanted:
+        for w in words(dump.name) - _TAGS:
+            found.update(item.by_word.get(w, [])[:200])
+    return {item.files[i] for i in found}
 
 
 def _candidate(item: Item, dump: TargetDump, files: list[File], score: float, verified: bool, how: str) -> Candidate:

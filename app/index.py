@@ -44,7 +44,7 @@ def parse_identifiers(value: Any) -> tuple[list[str], list[str]]:
     return found, bad
 
 
-@dataclass
+@dataclass(eq=False)
 class File:
     path: str
     size: int | None

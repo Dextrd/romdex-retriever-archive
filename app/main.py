@@ -14,7 +14,7 @@ from . import archive, retrieve
 from .contract import CONTRACT_VERSION, FetchRequest, HealthRequest, Jobs, SearchRequest, dump, env, error, staging_directory
 from .index import Index, Schedule, parse_identifiers
 
-VERSION = "1.0.0"
+VERSION = "0.1.0"
 STAGING = env("STAGING_ROOT", "/staging")
 CACHE = env("CACHE_ROOT", "/cache")
 REFRESH_BUDGET_SECONDS = 90.0  # Refresh index answers within Romdex's two minutes; the rest carries on

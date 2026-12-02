@@ -66,7 +66,7 @@ their `staging` volume:
 ```
 
 and `archive-index:` under `volumes:` at the end of the file. Then start it with `docker compose up -d`. `latest`
-follows each release; to choose when it changes, use a version such as `1` or `1.0.0` instead. On SELinux hosts with
+follows each release; to choose when it changes, use a version such as `0.1` or `0.1.0` instead. On SELinux hosts with
 podman, give it the same `security_opt` as Romdex's own containers.
 
 Then add `http://retriever-archive:8080` under Settings → Plugins in Romdex and list your items in its settings.

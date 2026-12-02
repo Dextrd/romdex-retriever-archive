@@ -2,7 +2,7 @@
 
 What changed in each release of this plugin. Versions follow [semantic versioning](https://semver.org).
 
-## [Unreleased]
+## [0.1.0]
 
 - The first release: indexes the archive.org items you list from their metadata, offers each item that has one of a
   game's dumps (by checksum, by the DAT's names, by an archive named after the dump, or by the closest name), and

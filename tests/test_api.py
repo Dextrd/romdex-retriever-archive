@@ -465,3 +465,41 @@ def test_a_cancelled_fetch_stops_and_leaves_nothing(fake, client, tmp_path, monk
 def test_unknown_jobs_and_checks(client):
     assert client.get("/v1/fetch/nope").json()["code"] == "unknown-job"
     assert client.post("/v1/checks/nope", json={"settings": {}}).json()["code"] == "unknown-check"
+
+
+# ---- Names and headers as collections have them ----
+
+ZELDA = b"\x00" * 4096  # the game, as the DAT has it
+ZELDA_HEADERED = b"NES\x1a" + b"\x00" * 12 + ZELDA
+
+
+def zelda_game(*names):
+    return {"system": "Nintendo - Nintendo Entertainment System", "title": "Legend of Zelda, The", "dumps": [
+        {"name": n, "regions": ["USA"], "files": [{"name": f"{n}.nes", **sums(ZELDA if "Rev 1" in n else b"other")}]}
+        for n in names]}
+
+
+def test_a_revision_named_by_its_letter_is_the_one_numbered_so(fake, client):
+    fake.add("nes-set", {"Games/Legend of Zelda, The (USA) (Rev-A).nes": ZELDA, "Games/Other (USA) (Rev B).nes": b"?"},
+             checksums=False)
+    [found] = search(client, settings("nes-set"), zelda_game("Legend of Zelda, The (USA) (Rev 1)"))
+    assert found["name"] == "Legend of Zelda, The (USA) (Rev-A).nes" and found["score"] == 0.95
+    assert json.loads(found["candidateId"])["f"] == ["Games/Legend of Zelda, The (USA) (Rev-A).nes"]
+
+
+def test_a_rom_with_a_copier_header_isnt_taken_for_another_dump(fake, client):
+    # archive.org's checksums count the header, so they aren't the DAT's; the size, with the header, is.
+    fake.add("nes-set", {"Games/Legend of Zelda, The (USA) (Rev-A).nes": ZELDA_HEADERED})
+    [found] = search(client, settings("nes-set"), zelda_game("Legend of Zelda, The (USA) (Rev 1)"))
+    assert found["verified"] is False and found["score"] == 0.95
+    assert "copier header" in found["notes"]
+    # A header's worth bigger isn't a header on a system without them.
+    fake.add("gb-set", {"Pixel Pond (USA).gb": POND + b"\x00" * 16})
+    assert search(client, settings("gb-set")) == []
+
+
+def test_a_file_named_as_another_of_the_games_dumps_isnt_offered_as_the_closest_name(fake, client):
+    fake.add("nes-set", {"Games/Legend of Zelda, The (USA) (Rev-A).nes": ZELDA_HEADERED})
+    game = zelda_game("Legend of Zelda, The (USA) (Rev 1)", "Legend of Zelda, The (USA)")
+    assert [f["dumpName"] for f in search(client, settings("nes-set"), game)] == ["Legend of Zelda, The (USA) (Rev 1)"]
+    assert search(client, settings("nes-set"), game, dumpName="Legend of Zelda, The (USA)") == []

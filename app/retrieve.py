@@ -24,13 +24,16 @@ import httpx
 from . import archive
 from .contract import Candidate, Job, Target, TargetDump
 from .index import IDENTIFIER, File, Index, Item, parse_identifiers
-from .matching import similarity, words
+from .matching import key, similarity, words
 
 # What a dump may come as besides its own files, which Romdex reads inside.
 CONTAINERS = {".zip", ".7z", ".chd", ".rvz", ".rar"}
 # Never a game: what items bring along.
 EXTRAS = {".txt", ".nfo", ".jpg", ".jpeg", ".png", ".gif", ".url", ".sfv", ".md5", ".sha1", ".dat", ".xml", ".htm",
           ".html", ".pdf", ".exe", ".torrent", ".json", ".sqlite", ".log", ".csv"}
+# Copier headers some cartridge images keep in front of the game, which the DATs leave out, by extension: the file
+# is that much bigger and its checksums aren't the DAT's. Romdex reads past them, as these are the ones it knows.
+HEADERS = {".nes": 16, ".lnx": 64, ".a78": 128, ".smc": 512, ".sfc": 512, ".swc": 512, ".fig": 512}
 # Words that don't say which game a file is, so a name is looked up by the others.
 _TAGS = {"usa", "europe", "japan", "world", "en", "fr", "de", "es", "it", "ja", "rev", "v1", "beta", "proto", "demo",
          "the", "a", "of", "and", "disc", "track"}
@@ -58,8 +61,21 @@ def _by_checksums(item: Item, dump: TargetDump) -> list[File] | None:
     return found or None
 
 
+def headered(have: File, want: Any) -> bool:
+    """Whether the file is the dump with a copier header in front, by its size."""
+    extra = HEADERS.get(have.suffix)
+    return bool(extra and have.size is not None and want.size is not None and have.size == want.size + extra)
+
+
+def _same_size(have: File, want: Any) -> bool:
+    return have.size == want.size or headered(have, want)
+
+
 def _differs(have: File, want: Any) -> bool:
-    """Whether both list a checksum and they aren't the same: another dump with the same name, such as a bad one."""
+    """Whether both list a checksum and they aren't the same: another dump with the same name, such as a bad one. A
+    file with a copier header can't be told apart this way, as archive.org's checksums count the header."""
+    if headered(have, want):
+        return False
     for kind in ("sha1", "md5", "crc32"):
         a, b = getattr(have, kind), getattr(want, kind)
         if a and b:
@@ -73,32 +89,33 @@ def _by_names(item: Item, dump: TargetDump) -> tuple[list[File], float] | None:
         return None
     folders: dict[str, list[File]] = {}
     for want in dump.files:
-        for i in item.by_base.get(want.name.lower(), []):
+        for i in item.by_base.get(key(want.name), []):
             f = item.files[i]
             if not _differs(f, want):
                 folders.setdefault(str(PurePosixPath(f.path).parent), []).append(f)
     for picked in folders.values():
-        names = {f.base.lower(): f for f in picked}
-        if all(w.name.lower() in names for w in dump.files):
-            chosen = [names[w.name.lower()] for w in dump.files]
-            same = all(f.size == w.size for f, w in zip(chosen, dump.files))
+        names = {key(f.base): f for f in picked}
+        if all(key(w.name) in names for w in dump.files):
+            chosen = [names[key(w.name)] for w in dump.files]
+            same = all(_same_size(f, w) for f, w in zip(chosen, dump.files))
             return chosen, 0.95 if same else 0.85
     return None
 
 
 def _packed(item: Item, dump: TargetDump) -> list[File] | None:
-    packed = [item.files[i] for i in item.by_stem.get(dump.name.lower(), []) if item.files[i].suffix in CONTAINERS]
+    packed = [item.files[i] for i in item.by_stem.get(key(dump.name), []) if item.files[i].suffix in CONTAINERS]
     return [packed[0]] if packed else None
 
 
-def _alike(item: Item, dump: TargetDump, min_score: float) -> tuple[list[File], float] | None:
-    """The file named most like the dump, looked for among the files that share its rarest words."""
+def _alike(item: Item, dump: TargetDump, min_score: float, others: frozenset[str]) -> tuple[list[File], float] | None:
+    """The file named most like the dump, looked for among the files that share its rarest words; but for files named
+    as another of the game's dumps (`others`), such as another revision, which are that one."""
     keys = [w for w in words(dump.name) if w not in _TAGS] or list(words(dump.name))
     lists = sorted((item.by_word.get(w, []) for w in keys), key=len)
     if not lists or not lists[0]:
         return None
     pool = {i for posting in lists[:2] for i in posting}
-    games = [item.files[i] for i in pool if item.files[i].suffix not in EXTRAS]
+    games = [item.files[i] for i in pool if item.files[i].suffix not in EXTRAS and key(item.files[i].stem) not in others]
     # A loose file of a one-file dump with other checksums than the DAT's is another dump, whatever it's called.
     if len(dump.files) == 1:
         games = [f for f in games if f.suffix in CONTAINERS or not _differs(f, dump.files[0])]
@@ -114,15 +131,16 @@ def _alike(item: Item, dump: TargetDump, min_score: float) -> tuple[list[File], 
     return [best], score
 
 
-def match(item: Item, dump: TargetDump, min_score: float) -> tuple[list[File], float, bool, str] | None:
+def match(item: Item, dump: TargetDump, min_score: float, others: frozenset[str] = frozenset()) -> tuple[list[File], float, bool, str] | None:
     """The item's files for the dump, how sure that is, whether their checksums are the DAT's, and how they were found."""
     if found := _by_checksums(item, dump):
         return found, 1.0, True, "Its checksums are the DAT's."
     if named := _by_names(item, dump):
-        return named[0], named[1], False, "Named as the DAT names it."
+        header = any(headered(f, w) for f, w in zip(named[0], dump.files))
+        return named[0], named[1], False, "Named as the DAT names it" + (", with a copier header Romdex reads past." if header else ".")
     if packed := _packed(item, dump):
         return packed, 0.9, False, "An archive named after the dump; Romdex checks what's inside."
-    if alike := _alike(item, dump, min_score):
+    if alike := _alike(item, dump, min_score, others):
         return alike[0], alike[1], False, "The file named most like the dump."
     return None
 
@@ -139,12 +157,13 @@ def search(index: Index, target: Target, limit: int, settings: dict[str, Any]) -
     if not items and problems:
         raise RuntimeError("; ".join(problems))
     wanted = dumps(target)
+    names = {key(d.name) for d in target.dumps}
     found: list[tuple[tuple[Any, ...], Candidate]] = []
     for place, item in enumerate(items):
         if item.restricted and account is None:
             continue
         for d, dump in enumerate(wanted):
-            if (matched := match(item, dump, min_score)) is None:
+            if (matched := match(item, dump, min_score, frozenset(names - {key(dump.name)}))) is None:
                 continue
             files, score, verified, how = matched
             found.append(((d, not verified, -score, place), _candidate(item, dump, files, score, verified, how)))

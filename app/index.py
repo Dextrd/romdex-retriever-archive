@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 from . import archive
-from .matching import words
+from .matching import key, words
 
 # archive.org identifiers: letters, digits, dots, dashes and underscores.
 IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
@@ -88,8 +88,8 @@ class Item:
                 self.by_md5.setdefault(f.md5, []).append(i)
             if f.crc32:
                 self.by_crc.setdefault((f.crc32, f.size), []).append(i)
-            self.by_base.setdefault(f.base.lower(), []).append(i)
-            self.by_stem.setdefault(f.stem.lower(), []).append(i)
+            self.by_base.setdefault(key(f.base), []).append(i)
+            self.by_stem.setdefault(key(f.stem), []).append(i)
             for w in words(f.stem):
                 self.by_word.setdefault(w, []).append(i)
 

@@ -2,6 +2,13 @@
 
 What changed in each release of this plugin. Versions follow [semantic versioning](https://semver.org).
 
+## [Unreleased]
+
+- A ROM with a copier header, as NES, Lynx, Atari 7800 and some SNES sets have them, is offered for its dump: it was
+  passed over as another dump, since archive.org's checksums count the header. Romdex reads past it.
+- A revision named by its letter, such as `Legend of Zelda, The (USA) (Rev-A).nes`, is found for the DAT's
+  `(Rev 1)`, and a file named as another of the game's dumps isn't offered as the closest name for this one.
+
 ## [0.1.0]
 
 - The first release: indexes the archive.org items you list from their metadata, offers each item that has one of a

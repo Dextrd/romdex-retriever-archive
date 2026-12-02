@@ -17,10 +17,15 @@ It runs beside [Romdex](https://github.com/Dextrd/Romdex) as a container of its 
   Romdex calls the plugin, and the health check says how far along that is.
 - **Search.** Looks for the game's dumps, as the DAT names them, in every item's index:
   - files whose checksums are the DAT's, whatever they're called: `verified`, with a score of 1;
-  - files named as the DAT names them, such as `Pixel Pond (USA).gb`, or a disc's cue sheet and every track. A file
-    with that name but other checksums than the DAT's is another dump, such as a bad one, and isn't offered;
+  - files named as the DAT names them, such as `Pixel Pond (USA).gb`, or a disc's cue sheet and every track, in
+    whichever folder of the item they're in. A revision named by its letter, as older sets do (`Rev-A`, `Rev B`),
+    counts as the one numbered so (`Rev 1`, `Rev 2`). A file with that name but other checksums than the DAT's is
+    another dump, such as a bad one, and isn't offered; unless it's a copier header bigger than the DAT says, as
+    NES, Lynx, Atari 7800 and some SNES ROMs come, as archive.org's checksums count the header and Romdex reads past
+    it;
   - an archive or a CHD named after the dump, such as `Pixel Pond (USA).zip`, which Romdex reads inside;
-  - failing those, the file named most like the dump, if it's at least as alike as **Lowest match score**.
+  - failing those, the file named most like the dump, if it's at least as alike as **Lowest match score**, but for
+    one named as another of the game's dumps, such as another revision.
 
   Each item that has the dump is offered separately, the dump you'd want most first, then verified before not, then
   your items in the order you listed them. When one doesn't work out, Romdex tries the next.

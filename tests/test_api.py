@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import archive, index as index_module, main, retrieve
-from app.contract import Jobs
+from romdex_retriever import Jobs
 from app.index import Index, Schedule, parse_identifiers
 
 
@@ -123,10 +123,10 @@ def fake(monkeypatch, tmp_path):
     fake = FakeArchive()
     monkeypatch.setattr(archive, "http", lambda: httpx.Client(transport=httpx.MockTransport(fake), timeout=10))
     monkeypatch.setattr(archive, "_logins", {})
-    monkeypatch.setattr(main, "STAGING", str(tmp_path / "staging"))
+    monkeypatch.setattr(main.retriever, "staging_root", tmp_path / "staging")
     monkeypatch.setattr(main, "index", Index(tmp_path / "cache"))
     monkeypatch.setattr(main, "schedule", Schedule(main.index))
-    monkeypatch.setattr(main, "jobs", Jobs(2))
+    monkeypatch.setattr(main.retriever, "jobs", Jobs(2))
     monkeypatch.setattr(retrieve, "time", SimpleNamespace(sleep=lambda s: None))  # no waiting between tries
     (tmp_path / "staging").mkdir()
     return fake

@@ -14,8 +14,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
-import re
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -23,7 +21,7 @@ from typing import Any
 import httpx
 
 from . import archive
-from .contract import Candidate, Job, Target, TargetDump
+from romdex_retriever import Candidate, Job, Target, TargetDump, dump_folder, fetched, safe_name, share
 from .index import IDENTIFIER, File, Index, Item, parse_identifiers
 from .matching import key, similarity, words
 
@@ -245,10 +243,6 @@ def _candidate(item: Item, dump: TargetDump, files: list[File], score: float, ve
 
 # ---- Fetch ----
 
-def _safe(name: str) -> str:
-    return re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip() or "file"
-
-
 def chosen(candidate_id: str) -> tuple[str, str | None, list[str]]:
     """The item, dump and files a candidate is for; refuses anything that isn't one of this plugin's."""
     try:
@@ -276,14 +270,12 @@ def fetch(index: Index, job: Job, candidate_id: str, directory: Path, settings: 
     # A dump of several files, such as a disc's cue sheet and tracks, stays together in a folder of its own.
     into = directory
     if len(paths) > 1:
-        into = directory / _safe(dump_name or PurePosixPath(paths[0]).stem)
-        into.mkdir(exist_ok=True)
-        os.chmod(into, 0o777)
+        into = dump_folder(directory, dump_name or PurePosixPath(paths[0]).stem)
     written: list[Path] = []
     done = 0
     try:
         for path in paths:
-            target = into / _safe(PurePosixPath(path).name)
+            target = into / safe_name(PurePosixPath(path).name)
             written.append(target)
 
             def progress(n: int) -> None:
@@ -291,13 +283,13 @@ def fetch(index: Index, job: Job, candidate_id: str, directory: Path, settings: 
                     job.progress = min(0.99, (done + n) / total)
             size = _download(job, identifier, path, account, target, progress)
             _check(identifier, path, target, size, listed[path])
-            os.chmod(target, 0o666)  # the core and the igir worker run as other users, and need to read and move it
+            share(target)
             done += size
     except BaseException:
         for f in written:
             f.unlink(missing_ok=True)
         raise
-    return [{"path": f.relative_to(directory).as_posix(), "size": f.stat().st_size} for f in written]
+    return [fetched(f, directory) for f in written]
 
 
 def _download(job: Job, identifier: str, path: str, account: archive.Login | None, target: Path, progress) -> int:

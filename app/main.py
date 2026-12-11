@@ -7,16 +7,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request
-from fastapi.exceptions import HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
+
+from romdex_retriever import Candidate, FetchRequest, Retriever, SearchRequest, Work, env, error
 
 from . import archive, retrieve
-from .contract import CONTRACT_VERSION, FetchRequest, HealthRequest, Jobs, SearchRequest, dump, env, error, staging_directory
 from .index import Index, Schedule, parse_identifiers
 
 VERSION = "0.1.0"
-STAGING = env("STAGING_ROOT", "/staging")
 CACHE = env("CACHE_ROOT", "/cache")
 REFRESH_BUDGET_SECONDS = 90.0  # Refresh index answers within Romdex's two minutes; the rest carries on
 
@@ -40,25 +38,6 @@ SETTINGS_SCHEMA: dict[str, Any] = {
     },
 }
 
-MANIFEST: dict[str, Any] = {
-    "id": "romdex.retrieval.archive",
-    "name": "Internet Archive",
-    "version": VERSION,
-    "type": "retrieval",
-    "contractVersion": CONTRACT_VERSION,
-    "description": "Looks for a game's dumps in the archive.org items you list, by the checksums and names in their "
-                   "file lists, and downloads them.",
-    "homepage": "https://github.com/Dextrd/romdex-retriever-archive",
-    "capabilities": ["search", "cancel"],
-    "settingsSchema": SETTINGS_SCHEMA,
-    "access": {"network": ["archive.org", "archive.org's download servers"], "files": ["staging (write)", "its index cache"]},
-    "checks": [
-        {"id": "refresh", "title": "Refresh index",
-         "description": "Reads every item's file list from archive.org again now, whether or not it's due."},
-        {"id": "login", "title": "Test login", "description": "Logs in to archive.org with the email and password."},
-    ],
-}
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 index = Index(Path(CACHE))
 schedule = Schedule(index)
@@ -70,17 +49,21 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Romdex Internet Archive retriever", version=VERSION, lifespan=lifespan)
-jobs = Jobs(int(env("PARALLEL_FETCHES", "2")))
+retriever = Retriever({
+    "id": "romdex.retrieval.archive",
+    "name": "Internet Archive",
+    "version": VERSION,
+    "contractVersion": "1.0",
+    "description": "Looks for a game's dumps in the archive.org items you list, by the checksums and names in their "
+                   "file lists, and downloads them.",
+    "homepage": "https://github.com/Dextrd/romdex-retriever-archive",
+    "settingsSchema": SETTINGS_SCHEMA,
+    "access": {"network": ["archive.org", "archive.org's download servers"], "files": ["staging (write)", "its index cache"]},
+}, lifespan=lifespan)
+app = retriever.app
 
 
-@app.exception_handler(HTTPException)
-async def contract_error(_: Request, e: HTTPException) -> JSONResponse:
-    body = e.detail if isinstance(e.detail, dict) else {"error": str(e.detail)}
-    return JSONResponse(body, status_code=e.status_code)
-
-
-def check_settings(settings: dict[str, Any]) -> list[str]:
+def identifiers_in(settings: dict[str, Any]) -> list[str]:
     """The identifiers, once the settings are usable; remembered for the schedule."""
     identifiers, bad = parse_identifiers(settings.get("identifiers"))
     if bad:
@@ -93,38 +76,22 @@ def check_settings(settings: dict[str, Any]) -> list[str]:
     return identifiers
 
 
+@retriever.validate_settings
+def check_settings(settings: dict[str, Any]) -> None:
+    identifiers_in(settings)
+
+
 def _plural(n: int, word: str) -> str:
     return f"{n:,} {word}{'' if n == 1 else 's'}"
 
 
-@app.get("/v1/manifest")
-def manifest() -> dict[str, Any]:
-    return MANIFEST
-
-
-@app.post("/v1/checks/{check}")
-def run_check(check: str, body: HealthRequest) -> dict[str, Any]:
-    if check not in ("refresh", "login"):
-        raise error(404, f"This plugin has no check called {check}.", "unknown-check")
-    settings = body.settings
-    if check == "login":
-        if not settings.get("email"):
-            return {"passed": False, "message": "Fill in the archive.org email and password first."}
-        try:
-            archive.login(settings, fresh=True)
-        except archive.LoginFailed as e:
-            return {"passed": False, "message": str(e)}
-        except Exception as e:
-            return {"passed": False, "message": f"Couldn't reach archive.org: {e}"}
-        return {"passed": True, "message": "Logged in to archive.org."}
-
+@retriever.check("refresh", "Refresh index", "Reads every item's file list from archive.org again now, whether or not it's due.")
+def refresh(settings: dict[str, Any]) -> tuple[bool, str]:
+    identifiers = identifiers_in(settings)
     try:
-        identifiers = check_settings(settings)
         account = archive.login(settings)
-    except HTTPException as e:
-        return {"passed": False, "message": e.detail["error"]}
     except archive.LoginFailed as e:
-        return {"passed": False, "message": str(e)}
+        return False, str(e)
     index.forget_others(identifiers)
     items, problems = index.ensure(identifiers, account, None, budget=REFRESH_BUDGET_SECONDS, force=True)
     still = [i for i in identifiers if index.building(i)]
@@ -134,16 +101,25 @@ def run_check(check: str, body: HealthRequest) -> dict[str, Any]:
     failed = [p for p in problems if not p.endswith("still being indexed")]
     if failed:
         message += f". Couldn't read {'; '.join(p.rstrip('.') for p in failed)}"
-    return {"passed": not failed, "message": message + "."}
+    return not failed, message + "."
 
 
-@app.post("/v1/health")
-def health(body: HealthRequest) -> dict[str, Any]:
-    settings = body.settings
+@retriever.check("login", "Test login", "Logs in to archive.org with the email and password.")
+def test_login(settings: dict[str, Any]) -> tuple[bool, str]:
+    if not settings.get("email"):
+        return False, "Fill in the archive.org email and password first."
     try:
-        identifiers = check_settings(settings)
-    except HTTPException as e:
-        return {"status": "unhealthy", "message": e.detail["error"]}
+        archive.login(settings, fresh=True)
+    except archive.LoginFailed as e:
+        return False, str(e)
+    except Exception as e:
+        return False, f"Couldn't reach archive.org: {e}"
+    return True, "Logged in to archive.org."
+
+
+@retriever.on_health
+def health(settings: dict[str, Any]) -> dict[str, Any]:
+    identifiers = identifiers_in(settings)
     try:
         account = archive.login(settings)
     except archive.LoginFailed as e:
@@ -170,39 +146,21 @@ def health(body: HealthRequest) -> dict[str, Any]:
     return {"status": "healthy", "message": message + (", logged in" if account else "") + "."}
 
 
-@app.post("/v1/search")
-def search(body: SearchRequest) -> dict[str, Any]:
-    check_settings(body.settings)
+@retriever.on_search
+def search(request: SearchRequest) -> list[Candidate]:
     try:
-        candidates, _ = retrieve.search(index, body.target, max(1, min(body.limit, 25)), body.settings)
+        candidates, _ = retrieve.search(index, request.target, max(1, min(request.limit, 25)), request.settings)
     except archive.LoginFailed as e:
         raise error(502, str(e), "source-unavailable")
     except Exception as e:
         raise error(502, f"Couldn't search archive.org's items: {e}", "source-unavailable")
-    return {"candidates": dump(candidates)}
+    return candidates
 
 
-@app.post("/v1/fetch", status_code=202)
-def fetch(body: FetchRequest) -> dict[str, Any]:
-    check_settings(body.settings)
+@retriever.on_fetch
+def fetch(request: FetchRequest, directory: Path) -> Work:
     try:
-        retrieve.chosen(body.candidate.candidate_id)
+        retrieve.chosen(request.candidate.candidate_id)
     except ValueError as e:
         raise error(400, str(e), "invalid-candidate")
-    directory = staging_directory(STAGING, body.staging_directory)
-    job = jobs.start(body.job_id, lambda j: retrieve.fetch(index, j, body.candidate.candidate_id, directory, body.settings))
-    return job.status()
-
-
-@app.get("/v1/fetch/{job_id}")
-def status(job_id: str) -> dict[str, Any]:
-    if (job := jobs.get(job_id)) is None:
-        raise error(404, "No such job; the plugin may have restarted.", "unknown-job")
-    return job.status()
-
-
-@app.delete("/v1/fetch/{job_id}", status_code=204)
-def cancel(job_id: str) -> None:
-    if (job := jobs.get(job_id)) is None:
-        raise error(404, "No such job; the plugin may have restarted.", "unknown-job")
-    job.cancelled.set()
+    return lambda job: retrieve.fetch(index, job, request.candidate.candidate_id, directory, request.settings)

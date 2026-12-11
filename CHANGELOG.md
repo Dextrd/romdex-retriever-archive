@@ -12,6 +12,11 @@ What changed in each release of this plugin. Versions follow [semantic versionin
 - A revision named by its letter, such as `Legend of Zelda, The (USA) (Rev-A).nes`, is found for the DAT's
   `(Rev 1)`, and a file named as another of the game's dumps isn't offered as the closest name for this one.
 
+## Unreleased
+
+- Built on [romdex-retriever-kit](https://github.com/Dextrd/romdex-retriever-kit), which now holds the contract's
+  models, fetch jobs and staging helpers this plugin kept its own copy of. Nothing it answers changes.
+
 ## [0.1.0]
 
 - The first release: indexes the archive.org items you list from their metadata, offers each item that has one of a

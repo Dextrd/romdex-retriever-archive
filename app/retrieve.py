@@ -7,6 +7,10 @@ offer: another item, or another plugin's. An item is offered for a dump by, in o
 - files named as the DAT names the dump's, unless both list checksums and they differ, which makes it another dump;
 - an archive or a CHD named after the dump, which Romdex reads inside;
 - failing those, the file named most like the dump, if it's at least as alike as the lowest match score.
+
+With torrents on, the files in torrents uploaded to an item are looked through too, by name and size, as they come
+with no checksums, and downloaded with qBittorrent. With them always on, what's in an item's own torrent, which
+archive.org seeds, is downloaded through that rather than directly.
 """
 
 from __future__ import annotations
@@ -14,15 +18,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
+import romdex_retriever_qbit as qbit
+from romdex_retriever import Candidate, Job, Target, TargetDump, dump_folder, fetched, safe_name, share
 
 from . import archive
-from romdex_retriever import Candidate, Job, Target, TargetDump, dump_folder, fetched, safe_name, share
-from .index import IDENTIFIER, File, Index, Item, parse_identifiers
+from .index import IDENTIFIER, TORRENT_LIMIT, File, Index, Item, parse_identifiers, torrent_mode
 from .matching import key, similarity, words
 
 # What a dump may come as besides its own files, which Romdex reads inside.
@@ -169,7 +176,11 @@ def search(index: Index, target: Target, limit: int, settings: dict[str, Any]) -
     min_score = float(settings.get("minScore", 0.6))
     hours = float(settings.get("refreshHours", 24) or 0)
     account = archive.login(settings)
-    items, problems = index.ensure(identifiers, account, hours * 3600 if hours > 0 else None, budget=SEARCH_BUDGET_SECONDS)
+    torrents = torrent_mode(settings) != "never"
+    items, problems = index.ensure(identifiers, account, hours * 3600 if hours > 0 else None, budget=SEARCH_BUDGET_SECONDS,
+                                   torrents=torrents)
+    if not torrents:
+        items = [i.direct() for i in items]
     if not items and problems:
         raise RuntimeError("; ".join(problems))
     wanted = dumps(target)
@@ -182,7 +193,9 @@ def search(index: Index, target: Target, limit: int, settings: dict[str, Any]) -
             if (matched := match(item, dump, min_score, frozenset(names - {key(dump.name)}))) is None:
                 continue
             files, score, verified, how = matched
-            found.append(((d, not verified, -score, place), _candidate(item, dump, files, score, verified, how)))
+            # At the same score, a direct download before a torrent, which needs peers.
+            found.append(((d, not verified, -score, bool(files[0].torrent), place),
+                          _candidate(item, dump, files, score, verified, how)))
     found.sort(key=lambda f: f[0])
     _log_search(target, wanted, items, account, found, problems)
     return [c for _, c in found[:limit]], problems
@@ -227,8 +240,12 @@ def _candidate(item: Item, dump: TargetDump, files: list[File], score: float, ve
     sizes = [f.size for f in files]
     formats = sorted({f.suffix.lstrip(".") for f in files if f.suffix})
     notes = how + (f" From {item.title}." if item.title else "") + (" Needs your login." if item.restricted else "")
+    chosen = {"i": item.identifier, "d": dump.name, "f": [f.path for f in files]}
+    if torrent := files[0].torrent:
+        notes += f" In the torrent {torrent}, downloaded with qBittorrent."
+        chosen |= {"t": torrent, "h": item.torrents[torrent], "x": [f.index for f in files]}
     return Candidate(
-        candidate_id=json.dumps({"i": item.identifier, "d": dump.name, "f": [f.path for f in files]}, separators=(",", ":")),
+        candidate_id=json.dumps(chosen, separators=(",", ":")),
         name=files[0].base if len(files) == 1 else dump.name,
         source=f"Internet Archive: {item.identifier}",
         dump_name=dump.name,
@@ -243,34 +260,123 @@ def _candidate(item: Item, dump: TargetDump, files: list[File], score: float, ve
 
 # ---- Fetch ----
 
-def chosen(candidate_id: str) -> tuple[str, str | None, list[str]]:
-    """The item, dump and files a candidate is for; refuses anything that isn't one of this plugin's."""
+@dataclass(frozen=True)
+class Chosen:
+    """What a candidate is for: the item, the dump and its files; and for files in a torrent uploaded to the item, the
+    torrent, its info hash and the files' numbers in it."""
+    identifier: str
+    dump_name: str | None
+    paths: list[str]
+    torrent: str | None = None
+    info_hash: str | None = None
+    indexes: list[int] | None = None
+
+
+def _bad() -> ValueError:
+    return ValueError("That isn't one of this plugin's candidates.")
+
+
+def _relative(path: Any) -> bool:
+    return isinstance(path, str) and bool(path) and not path.startswith("/") and ".." not in PurePosixPath(path).parts
+
+
+def chosen(candidate_id: str) -> Chosen:
+    """What a candidate is for; refuses anything that isn't one of this plugin's."""
     try:
         body = json.loads(candidate_id)
         identifier, dump_name, paths = body["i"], body.get("d"), body["f"]
     except (ValueError, KeyError, TypeError):
-        raise ValueError("That isn't one of this plugin's candidates.")
+        raise _bad()
     if not isinstance(identifier, str) or not IDENTIFIER.match(identifier) or not isinstance(paths, list) or not paths:
-        raise ValueError("That isn't one of this plugin's candidates.")
-    for path in paths:
-        if not isinstance(path, str) or not path or path.startswith("/") or ".." in PurePosixPath(path).parts:
-            raise ValueError("That isn't one of this plugin's candidates.")
-    return identifier, dump_name if isinstance(dump_name, str) else None, paths
+        raise _bad()
+    if not all(_relative(path) for path in paths):
+        raise _bad()
+    dump_name = dump_name if isinstance(dump_name, str) else None
+    if "t" not in body:
+        return Chosen(identifier, dump_name, paths)
+    torrent, info_hash, indexes = body.get("t"), body.get("h"), body.get("x")
+    if (not _relative(torrent) or not isinstance(info_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", info_hash)
+            or not isinstance(indexes, list) or len(indexes) != len(paths)
+            or not all(isinstance(i, int) and i >= 0 for i in indexes)):
+        raise _bad()
+    return Chosen(identifier, dump_name, paths, torrent, info_hash.lower(), indexes)
 
 
 def fetch(index: Index, job: Job, candidate_id: str, directory: Path, settings: dict[str, Any]) -> list[dict[str, Any]]:
-    identifier, dump_name, paths = chosen(candidate_id)
+    want = chosen(candidate_id)
     try:
         account = archive.login(settings)
     except archive.LoginFailed as e:
         raise RuntimeError(str(e))
-    item = index.get(identifier)
+    item = index.get(want.identifier)
+    if want.torrent:
+        return _from_uploaded(index, job, want, account, directory, settings)
+    if torrent_mode(settings) == "always" and item is not None and item.own_torrent:
+        if (written := _from_own(job, want, item, account, directory, settings)) is not None:
+            return written
+    return _directly(job, want, item, account, directory)
+
+
+def _from_uploaded(index: Index, job: Job, want: Chosen, account: archive.Login | None, directory: Path,
+                   settings: dict[str, Any]) -> list[dict[str, Any]]:
+    """The files from the torrent uploaded to the item, with qBittorrent."""
+    assert want.torrent and want.info_hash and want.indexes is not None
+
+    def source() -> bytes:
+        kept = index.torrent_path(want.info_hash)
+        if kept.is_file():
+            return kept.read_bytes()
+        return archive.read(want.identifier, want.torrent, account, TORRENT_LIMIT)
+
+    inner = [path.removeprefix(f"{want.torrent}/") for path in want.paths]
+
+    def pick(files: list[qbit.TorrentFile]) -> tuple[str | None, list[int]]:
+        by_index = {f.index: f.path for f in files}
+        by_path = {f.path: f.index for f in files}
+        indexes = []
+        for number, path in zip(want.indexes, inner):
+            if by_index.get(number) == path:
+                indexes.append(number)
+            elif path in by_path:
+                indexes.append(by_path[path])
+            else:
+                raise RuntimeError(f"The torrent {want.torrent} in {want.identifier} doesn't have {path} any more.")
+        return want.dump_name, indexes
+    return qbit.fetch_torrent(job, want.info_hash, source, pick, directory, settings)
+
+
+def _from_own(job: Job, want: Chosen, item: Item, account: archive.Login | None, directory: Path,
+              settings: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The files through the item's own torrent, which archive.org seeds; None when it doesn't have them all, such as
+    files archive.org keeps out of it, so they're downloaded directly."""
+    assert item.own_torrent
+    data = archive.read(want.identifier, item.own_torrent, account, TORRENT_LIMIT)
+    info_hash, files = qbit.read(data)
+    numbers = {f.path: f.index for f in files}
+    wanted = [numbers.get(f"{want.identifier}/{path}") for path in want.paths]
+    if any(n is None for n in wanted):
+        return None
+    written = qbit.fetch_torrent(job, info_hash, data, lambda _: (want.dump_name, wanted), directory, settings)  # type: ignore[arg-type,return-value]
+    # Checked as a direct download is, though the torrent's pieces already were.
+    try:
+        for entry, path in zip(written, want.paths):
+            _check(want.identifier, path, directory / entry["path"], entry["size"], item.file(path))
+    except BaseException:
+        for entry in written:
+            (directory / entry["path"]).unlink(missing_ok=True)
+        raise
+    return written
+
+
+def _directly(job: Job, want: Chosen, item: Item | None, account: archive.Login | None,
+              directory: Path) -> list[dict[str, Any]]:
+    identifier, paths = want.identifier, want.paths
     listed = {path: item.file(path) if item else None for path in paths}
     total = sum(f.size or 0 for f in listed.values() if f) or None
     # A dump of several files, such as a disc's cue sheet and tracks, stays together in a folder of its own.
     into = directory
     if len(paths) > 1:
-        into = dump_folder(directory, dump_name or PurePosixPath(paths[0]).stem)
+        into = dump_folder(directory, want.dump_name or PurePosixPath(paths[0]).stem)
     written: list[Path] = []
     done = 0
     try:

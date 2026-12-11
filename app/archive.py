@@ -141,3 +141,14 @@ def download(identifier: str, path: str, account: Login | None, start: int = 0) 
                 yield (start + int(length) if length else None), response.iter_bytes(1 << 20)
                 return
     raise RuntimeError(f"archive.org redirected {path} too many times.")
+
+
+def read(identifier: str, path: str, account: Login | None, limit: int) -> bytes:
+    """A small file of the item, such as a torrent, whole; refuses one bigger than `limit` bytes."""
+    data = bytearray()
+    for _, chunks in download(identifier, path, account):
+        for chunk in chunks:
+            data += chunk
+            if len(data) > limit:
+                raise RuntimeError(f"{path} in {identifier} is bigger than a torrent should be.")
+    return bytes(data)

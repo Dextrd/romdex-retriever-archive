@@ -10,8 +10,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import archive, index as index_module, main, retrieve
 from romdex_retriever import Jobs
+from romdex_retriever_qbit import fetch as fetching, qbittorrent, torrent
+
+from app import archive, index as index_module, main, retrieve
 from app.index import Index, Schedule, parse_identifiers
 
 
@@ -161,11 +163,11 @@ def fetch(client, s, candidate, job="job-1", timeout=5.0):
 
 # ---- Settings and the manifest ----
 
-def test_manifest_offers_search_cancel_and_the_two_checks(client):
+def test_manifest_offers_search_cancel_and_the_checks(client):
     body = client.get("/v1/manifest").json()
     assert body["contractVersion"] == "1.0"
     assert body["capabilities"] == ["search", "cancel"]
-    assert [c["id"] for c in body["checks"]] == ["refresh", "login"]
+    assert [c["id"] for c in body["checks"]] == ["reflinks", "refresh", "login"]
     assert body["settingsSchema"]["properties"]["password"]["writeOnly"] is True
     assert body["settingsSchema"]["properties"]["identifiers"]["default"] == ""
 
@@ -528,3 +530,199 @@ def test_a_file_named_as_another_of_the_games_dumps_isnt_offered_as_the_closest_
     game = zelda_game("Legend of Zelda, The (USA) (Rev 1)", "Legend of Zelda, The (USA)")
     assert [f["dumpName"] for f in search(client, settings("nes-set"), game)] == ["Legend of Zelda, The (USA) (Rev 1)"]
     assert search(client, settings("nes-set"), game, dumpName="Legend of Zelda, The (USA)") == []
+
+
+# ---- Torrents ----
+
+def bencode(value) -> bytes:
+    if isinstance(value, int):
+        return b"i%de" % value
+    if isinstance(value, str):
+        value = value.encode()
+    if isinstance(value, bytes):
+        return b"%d:%s" % (len(value), value)
+    if isinstance(value, list):
+        return b"l" + b"".join(bencode(v) for v in value) + b"e"
+    return b"d" + b"".join(bencode(k) + bencode(value[k]) for k in sorted(value)) + b"e"
+
+
+def make_torrent(name: str, files: dict[str, bytes]) -> bytes:
+    info = {"name": name, "piece length": 16384, "pieces": b"\0" * 20,
+            "files": [{"path": path.split("/"), "length": len(data)} for path, data in files.items()]}
+    return bencode({"announce": "udp://tracker.invalid/announce", "info": info})
+
+
+class FakeQBittorrent:
+    """qBittorrent with torrents that finish as soon as they're started, writing the files' real bytes."""
+
+    def __init__(self, folder: Path):
+        self.folder, self.data, self.added, self.priorities = folder, {}, {}, {}
+
+    def knows(self, name: str, files: dict[str, bytes]) -> bytes:
+        self.data |= {f"{name}/{path}": data for path, data in files.items()}
+        return make_torrent(name, files)
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api/v2")
+        multipart = b"Content-Disposition" in request.content
+        form = parse_qs(request.content.decode(errors="replace")) if request.method == "POST" and not multipart else {}
+        if path == "/app/version":
+            return httpx.Response(200, text="v5.1.4")
+        if path == "/app/defaultSavePath":
+            return httpx.Response(200, text="/downloads")
+        if path == "/torrents/add":
+            start = request.content.index(b"d8:announce")
+            end = request.content.index(b"\r\n--", start)
+            info_hash, files = torrent.read(request.content[start:end])
+            self.added[info_hash] = {"files": files, "started": False}
+            return httpx.Response(200, text="Ok.")
+        if path in ("/torrents/addTags", "/torrents/removeTags", "/torrents/deleteTags", "/torrents/delete"):
+            return httpx.Response(200)
+        if path == "/torrents/tags":
+            return httpx.Response(200, json=["romdex"])
+        if path == "/torrents/info" and "hashes" not in request.url.params:
+            return httpx.Response(200, json=[{"hash": h, "tags": "romdex"} for h in self.added])
+        if path == "/torrents/info":
+            h = request.url.params["hashes"]
+            t = self.added.get(h)
+            return httpx.Response(200, json=[{"hash": h, "state": "uploading" if t["started"] else "stoppedDL",
+                                              "save_path": "/downloads/romdex", "tags": "romdex"}] if t else [])
+        if path == "/torrents/files":
+            h = request.url.params["hash"]
+            t, prio = self.added[h], self.priorities.get(h, {})
+            return httpx.Response(200, json=[{"index": f.index, "name": f.path, "size": f.size, "priority": prio.get(f.index, 1),
+                                              "progress": 1 if t["started"] and prio.get(f.index, 1) else 0} for f in t["files"]])
+        if path == "/torrents/filePrio":
+            for i in form["id"][0].split("|"):
+                self.priorities.setdefault(form["hash"][0], {})[int(i)] = int(form["priority"][0])
+            return httpx.Response(200)
+        if path == "/torrents/start":
+            h = form["hashes"][0]
+            self.added[h]["started"] = True
+            for f in self.added[h]["files"]:
+                if self.priorities.get(h, {}).get(f.index, 1):
+                    (self.folder / f.path).parent.mkdir(parents=True, exist_ok=True)
+                    (self.folder / f.path).write_bytes(self.data[f.path])
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+
+@pytest.fixture
+def qb(monkeypatch, tmp_path):
+    qb = FakeQBittorrent(tmp_path / "downloads")
+    monkeypatch.setattr(qbittorrent, "http", lambda base_url, headers: httpx.Client(
+        base_url=base_url, headers=headers, transport=httpx.MockTransport(qb)))
+    monkeypatch.setattr(fetching, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(fetching, "_tidied", set())
+    return qb
+
+
+def with_torrents(tmp_path, *identifiers, mode="uploaded"):
+    return settings(*identifiers, torrents=mode, qbittorrentUrl="http://qbittorrent:8080",
+                    downloadsFolder=str(tmp_path / "downloads"))
+
+
+def own_torrent(fake: FakeArchive, qb: FakeQBittorrent, identifier: str, files: dict[str, bytes]) -> None:
+    """The item's own torrent, as archive.org makes it: its files under a folder named after it."""
+    name = f"{identifier}_archive.torrent"
+    fake.items[identifier]["files"].append({"name": name, "source": "metadata", "format": "Archive BitTorrent"})
+    fake.contents[(identifier, name)] = qb.knows(identifier, files)
+
+
+def downloads(fake: FakeArchive, name: str) -> int:
+    return sum(c.startswith("GET archive.org/download/") and c.endswith(f"/{name}") for c in fake.calls)
+
+
+PACK = {"Handheld/Pixel Pond (USA).gb": POND, "Handheld/Pixel Pond (Japan).gb": POND_JP,
+        "Disc/Lily Leap (Europe).cue": DISC_CUE, "Disc/Lily Leap (Europe) (Track 1).bin": DISC_T1,
+        "Disc/Lily Leap (Europe) (Track 2).bin": DISC_T2}
+
+
+def test_whats_only_in_an_uploaded_torrent_is_offered_only_with_torrents_on(fake, qb, client, tmp_path):
+    fake.add("packs", {"Made-up Pack.torrent": qb.knows("Made-up Pack", PACK)})
+    assert search(client, settings("packs")) == []
+    assert not any(c.endswith(".torrent") for c in fake.calls)
+
+    s = with_torrents(tmp_path, "packs")
+    found = search(client, s)
+    assert [(f["name"], f["dumpName"], f["score"], f["verified"]) for f in found] == [
+        ("Pixel Pond (USA).gb", "Pixel Pond (USA)", 0.95, False), ("Pixel Pond (Japan).gb", "Pixel Pond (Japan)", 0.95, False)]
+    assert "In the torrent Made-up Pack.torrent" in found[0]["notes"]
+    chosen = json.loads(found[0]["candidateId"])
+    assert chosen["t"] == "Made-up Pack.torrent" and chosen["x"] == [0]
+    # Read once, and kept for the next search.
+    search(client, s)
+    assert downloads(fake, "Made-up Pack.torrent") == 1
+
+
+def test_a_dump_in_an_uploaded_torrent_is_fetched_alone_with_qbittorrent(fake, qb, client, tmp_path):
+    fake.add("packs", {"Made-up Pack.torrent": qb.knows("Made-up Pack", PACK)})
+    s = with_torrents(tmp_path, "packs")
+    [found] = search(client, s, LEAP_GAME)
+    status = fetch(client, s, found)
+    assert status["state"] == "completed", status
+    assert [f["path"] for f in status["files"]] == ["Lily Leap (Europe)/Lily Leap (Europe).cue",
+                                                    "Lily Leap (Europe)/Lily Leap (Europe) (Track 1).bin",
+                                                    "Lily Leap (Europe)/Lily Leap (Europe) (Track 2).bin"]
+    assert (tmp_path / "staging" / "job-1" / "Lily Leap (Europe)" / "Lily Leap (Europe) (Track 1).bin").read_bytes() == DISC_T1
+    [(info_hash, added)] = qb.added.items()
+    assert sorted(i for i, p in qb.priorities[info_hash].items() if p == 0) == [0, 1]  # only the disc downloads
+    # The torrent kept from the search was added; it isn't downloaded from archive.org again.
+    assert downloads(fake, "Made-up Pack.torrent") == 1
+
+
+def test_a_direct_download_comes_before_the_same_in_a_torrent(fake, qb, client, tmp_path):
+    fake.add("packs", {"Made-up Pack.torrent": qb.knows("Made-up Pack", PACK)})
+    fake.add("loose", {"Pixel Pond (USA).gb": POND}, checksums=False)
+    found = search(client, with_torrents(tmp_path, "packs", "loose"), dumpName="Pixel Pond (USA)")
+    assert [f["source"] for f in found] == ["Internet Archive: loose", "Internet Archive: packs"]
+
+
+def test_with_torrents_always_on_archive_orgs_files_come_through_its_torrent(fake, qb, client, tmp_path):
+    fake.add("pond-set", {"roms/Pixel Pond (USA).gb": POND, "roms/Pixel Pond (Japan).gb": POND_JP})
+    own_torrent(fake, qb, "pond-set", {"roms/Pixel Pond (USA).gb": POND})  # without the Japanese one, as if kept out
+    s = with_torrents(tmp_path, "pond-set", mode="always")
+    usa, japan = search(client, s)
+    status = fetch(client, s, usa)
+    assert status["state"] == "completed", status
+    assert (tmp_path / "staging" / "job-1" / "Pixel Pond (USA).gb").read_bytes() == POND
+    assert downloads(fake, "roms/Pixel Pond (USA).gb") == 0
+    # What the torrent doesn't have is downloaded directly.
+    assert fetch(client, s, japan, job="job-2")["state"] == "completed"
+    assert downloads(fake, "roms/Pixel Pond (Japan).gb") == 1
+
+
+def test_a_file_through_archive_orgs_torrent_is_checked_as_a_download_is(fake, qb, client, tmp_path):
+    fake.add("pond-set", {"Pixel Pond (USA).gb": POND})
+    own_torrent(fake, qb, "pond-set", {"Pixel Pond (USA).gb": b"x" * len(POND)})
+    s = with_torrents(tmp_path, "pond-set", mode="always")
+    [found] = search(client, s, dumpName="Pixel Pond (USA)")
+    status = fetch(client, s, found)
+    assert status["state"] == "failed" and "MD5" in status["error"]
+    assert list((tmp_path / "staging" / "job-1").iterdir()) == []
+
+
+def test_torrent_settings_are_checked_and_health_says_how_qbittorrent_is(fake, qb, client, tmp_path):
+    fake.add("pond-set", {"Pixel Pond (USA).gb": POND})
+    bad = client.post("/v1/health", json={"settings": settings("pond-set", torrents="sometimes")}).json()
+    assert bad["status"] == "unhealthy" and "torrents must be one of" in bad["message"]
+    s = with_torrents(tmp_path, "pond-set")
+    search(client, s)
+    assert "qBittorrent v5.1.4" in client.post("/v1/health", json={"settings": s}).json()["message"]
+
+
+def test_items_indexed_without_torrents_are_read_again_once_theyre_on(fake, qb, client, tmp_path):
+    fake.add("packs", {"Made-up Pack.torrent": qb.knows("Made-up Pack", PACK)})
+    search(client, settings("packs"))
+    assert not main.index.get("packs").torrents_read
+    assert len(search(client, with_torrents(tmp_path, "packs"))) == 2
+    assert main.index.get("packs").torrents_read
+
+
+def test_a_torrent_candidate_thats_not_this_plugins_is_refused(fake, client):
+    for extra in [{"t": "../x.torrent", "h": "a" * 40, "x": [0]}, {"t": "x.torrent", "h": "nothex", "x": [0]},
+                  {"t": "x.torrent", "h": "a" * 40, "x": [-1]}, {"t": "x.torrent", "h": "a" * 40, "x": [0, 1]}]:
+        candidate_id = json.dumps({"i": "x", "f": ["x.torrent/a.gb"], **extra})
+        response = client.post("/v1/fetch", json={"settings": settings("x"), "jobId": "j", "stagingDirectory": "j",
+                                                  "candidate": {"candidateId": candidate_id, "name": "x", "source": "x"}})
+        assert response.status_code == 400 and response.json()["code"] == "invalid-candidate", extra

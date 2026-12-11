@@ -16,6 +16,11 @@ What changed in each release of this plugin. Versions follow [semantic versionin
 
 - Built on [romdex-retriever-kit](https://github.com/Dextrd/romdex-retriever-kit), which now holds the contract's
   models, fetch jobs and staging helpers this plugin kept its own copy of. Nothing it answers changes.
+- Torrents, off unless you turn them on with the new `torrents` setting: `uploaded` looks inside the torrents uploaded
+  to your items, by name and size, and downloads what it finds there with your qBittorrent, only the dump's files;
+  `always` also downloads the items' own files through archive.org's torrent of each item. Built on
+  [romdex-retriever-qbit-kit](https://github.com/Dextrd/romdex-retriever-qbit-kit), with its qBittorrent settings and
+  the Check reflinks check. The index is read again once, as it now notes each item's torrents.
 
 ## [0.1.0]
 
